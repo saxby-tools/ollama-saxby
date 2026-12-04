@@ -27,10 +27,10 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19325
  2 files changed, 101 insertions(+), 22 deletions(-)
 
 diff --git a/server/sched.go b/server/sched.go
-index 941bbcc..45eee14 100644
+index 9834623..01ed875 100644
 --- a/server/sched.go
 +++ b/server/sched.go
-@@ -1486,26 +1486,40 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
+@@ -1487,26 +1487,40 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
  // a before and after GPU memory allocation.  The returned channel
  // will be notified when we're done waiting, or have timed out and should
  // proceed anyway
@@ -81,7 +81,7 @@ index 941bbcc..45eee14 100644
  	freeMemoryNow := freeMemoryBefore
  
  	go func() {
-@@ -1517,21 +1531,15 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
+@@ -1518,21 +1532,15 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
  		for {
  			select {
  			case <-ticker.C:

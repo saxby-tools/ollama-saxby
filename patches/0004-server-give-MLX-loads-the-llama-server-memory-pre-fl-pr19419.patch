@@ -42,7 +42,7 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19419
  create mode 100644 mlxrunner/estimate_test.go
 
 diff --git a/mlxrunner/client.go b/mlxrunner/client.go
-index 50b9d12..024a29d 100644
+index 60ff1aa..f652773 100644
 --- a/mlxrunner/client.go
 +++ b/mlxrunner/client.go
 @@ -27,10 +27,8 @@ import (
@@ -95,7 +95,7 @@ index 50b9d12..024a29d 100644
  // CheckRuntime reports whether an MLX dynamic library was loaded successfully.
  func CheckRuntime() error {
  	if _, err := mlx.LoadedLibraryPath(); err != nil {
-@@ -663,15 +665,23 @@ func (c *Client) currentMemory() uint64 {
+@@ -668,15 +670,23 @@ func (c *Client) currentMemory() uint64 {
  	return c.memory.Load()
  }
  
@@ -751,7 +751,7 @@ index 0000000..d73e4cc
 +	}
 +}
 diff --git a/server/sched.go b/server/sched.go
-index 45eee14..7f78858 100644
+index 01ed875..67d952b 100644
 --- a/server/sched.go
 +++ b/server/sched.go
 @@ -75,11 +75,28 @@ type Scheduler struct {
@@ -791,7 +791,7 @@ index 45eee14..7f78858 100644
  		getGpuFn:        discover.GPUDevices,
  		getSystemInfoFn: discover.GetSystemInfo,
  		waitForRecovery: 5 * time.Second,
-@@ -628,7 +646,19 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
+@@ -629,7 +647,19 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
  				}
  			}
  		} else {
@@ -812,7 +812,7 @@ index 45eee14..7f78858 100644
  		}
  		if err != nil {
  			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
-@@ -841,6 +871,42 @@ func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
+@@ -842,6 +872,42 @@ func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
  	return uint64(opts.NumGPU) < f.KV().BlockCount()+1
  }
  

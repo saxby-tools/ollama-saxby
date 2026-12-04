@@ -697,10 +697,10 @@ index 9d8f08a..402c870 100644
  	tests := []struct {
  		name         string
 diff --git a/server/sched.go b/server/sched.go
-index c60d43e..941bbcc 100644
+index 83a8d41..9834623 100644
 --- a/server/sched.go
 +++ b/server/sched.go
-@@ -576,7 +576,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
+@@ -577,7 +577,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
  			}
  
  			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -709,7 +709,7 @@ index c60d43e..941bbcc 100644
  			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
  			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
  			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-@@ -826,7 +826,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
+@@ -827,7 +827,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
  
  	req.opts.NumCtx = newNumCtx
  	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -718,7 +718,7 @@ index c60d43e..941bbcc 100644
  	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
  	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
  	newNumBatch = req.opts.NumBatch
-@@ -1170,7 +1170,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
+@@ -1171,7 +1171,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
  
  func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
  	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -727,7 +727,7 @@ index c60d43e..941bbcc 100644
  	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
  
  	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
-@@ -1234,7 +1234,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts
+@@ -1235,7 +1235,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts
  	modelSize := modelFileSize(req.model.modelPaths()...)
  	loadedMmapSize := s.loadedMmapModelSizeLocked()
  	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
