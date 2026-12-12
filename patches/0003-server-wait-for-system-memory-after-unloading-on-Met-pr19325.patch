@@ -27,10 +27,10 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19325
  2 files changed, 101 insertions(+), 22 deletions(-)
 
 diff --git a/server/sched.go b/server/sched.go
-index 9834623..01ed875 100644
+index 83241ad..ae8a0e6 100644
 --- a/server/sched.go
 +++ b/server/sched.go
-@@ -1487,26 +1487,40 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
+@@ -1519,26 +1519,40 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
  // a before and after GPU memory allocation.  The returned channel
  // will be notified when we're done waiting, or have timed out and should
  // proceed anyway
@@ -81,7 +81,7 @@ index 9834623..01ed875 100644
  	freeMemoryNow := freeMemoryBefore
  
  	go func() {
-@@ -1518,21 +1532,15 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
+@@ -1550,21 +1564,15 @@ func (s *Scheduler) waitForVRAMRecovery(runner *runnerRef, runners []ml.Filtered
  		for {
  			select {
  			case <-ticker.C:
@@ -110,10 +110,10 @@ index 9834623..01ed875 100644
  					finished <- struct{}{}
  					return
 diff --git a/server/sched_test.go b/server/sched_test.go
-index c1b5e10..9dc5237 100644
+index a8d6ecc..81d860e 100644
 --- a/server/sched_test.go
 +++ b/server/sched_test.go
-@@ -2386,3 +2386,74 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
+@@ -2523,3 +2523,74 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
  	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
  	require.Equal(t, expectedFree, gpus[0].FreeMemory)
  }

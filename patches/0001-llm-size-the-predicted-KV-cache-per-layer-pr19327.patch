@@ -46,10 +46,10 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19327
  4 files changed, 609 insertions(+), 17 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index d4a6dd6..5888c83 100644
+index c9ef0da..d04a5aa 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -2912,25 +2912,220 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+@@ -2916,25 +2916,220 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
  	return total, vram
  }
  
@@ -284,7 +284,7 @@ index d4a6dd6..5888c83 100644
  
  // memoryParsingWriter wraps an io.Writer and parses llama-server log output
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index 9d8f08a..402c870 100644
+index 6b22de5..74904d0 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
 @@ -8,6 +8,7 @@ import (
@@ -295,7 +295,7 @@ index 9d8f08a..402c870 100644
  	"net"
  	"net/http"
  	"net/http/httptest"
-@@ -4106,6 +4107,400 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
+@@ -4111,6 +4112,400 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
  	}
  }
  
@@ -697,10 +697,10 @@ index 9d8f08a..402c870 100644
  	tests := []struct {
  		name         string
 diff --git a/server/sched.go b/server/sched.go
-index 83a8d41..9834623 100644
+index 8306e64..83241ad 100644
 --- a/server/sched.go
 +++ b/server/sched.go
-@@ -577,7 +577,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
+@@ -595,7 +595,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
  			}
  
  			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -709,7 +709,7 @@ index 83a8d41..9834623 100644
  			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
  			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
  			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-@@ -827,7 +827,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
+@@ -850,7 +850,7 @@ func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int
  
  	req.opts.NumCtx = newNumCtx
  	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -718,7 +718,7 @@ index 83a8d41..9834623 100644
  	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
  	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
  	newNumBatch = req.opts.NumBatch
-@@ -1171,7 +1171,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
+@@ -1194,7 +1194,7 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
  
  func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
  	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -727,7 +727,7 @@ index 83a8d41..9834623 100644
  	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
  
  	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
-@@ -1235,7 +1235,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts
+@@ -1258,7 +1258,7 @@ func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts
  	modelSize := modelFileSize(req.model.modelPaths()...)
  	loadedMmapSize := s.loadedMmapModelSizeLocked()
  	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -737,10 +737,10 @@ index 83a8d41..9834623 100644
  	placementGpus := gpusForPlacement(gpus, launchOpts)
  
 diff --git a/server/sched_test.go b/server/sched_test.go
-index dc6120f..c1b5e10 100644
+index 2af28a4..a8d6ecc 100644
 --- a/server/sched_test.go
 +++ b/server/sched_test.go
-@@ -1484,6 +1484,8 @@ func TestSchedLlamaServerPredictionUsesTotalParallelContext(t *testing.T) {
+@@ -1613,6 +1613,8 @@ func TestSchedLlamaServerPredictionUsesTotalParallelContext(t *testing.T) {
  	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
  	defer done()
  	t.Setenv("OLLAMA_NUM_PARALLEL", "2")
