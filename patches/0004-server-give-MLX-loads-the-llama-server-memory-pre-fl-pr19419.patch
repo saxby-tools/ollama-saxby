@@ -27,19 +27,22 @@ same evict-before-spawn check as for llama-server, with matching log
 lines, and the client books max(live, predicted) so the headroom stays
 reserved. For qwen3.8:27b the prediction is 41 GiB.
 
+GLM 5 also caches sparse-indexer keys beside its latent, and its Flash
+variant a float32 delta-attention state; both are counted.
+
 The runner's compute buffers and MLX's allocator cache are still not
 counted, as for llama-server; the 20% headroom covers them.
 
-Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Ollama-PR: https://github.com/ollama/ollama/pull/19419
 ---
  mlxrunner/client.go        |  32 ++--
  mlxrunner/client_test.go   |  14 ++
- mlxrunner/estimate.go      | 337 +++++++++++++++++++++++++++++++++++++
- mlxrunner/estimate_test.go | 259 ++++++++++++++++++++++++++++
- server/sched.go            |  68 +++++++-
- server/sched_test.go       | 121 +++++++++++++
- 6 files changed, 819 insertions(+), 12 deletions(-)
+ mlxrunner/estimate.go      | 380 +++++++++++++++++++++++++++++++++++++
+ mlxrunner/estimate_test.go | 309 ++++++++++++++++++++++++++++++
+ server/sched.go            |  68 ++++++-
+ server/sched_test.go       | 121 ++++++++++++
+ 6 files changed, 912 insertions(+), 12 deletions(-)
  create mode 100644 mlxrunner/estimate.go
  create mode 100644 mlxrunner/estimate_test.go
 
@@ -150,10 +153,10 @@ index 487a92f..63e1285 100644
  		thoughtOpen int32 = iota
 diff --git a/mlxrunner/estimate.go b/mlxrunner/estimate.go
 new file mode 100644
-index 0000000..4b57e70
+index 0000000..993c57d
 --- /dev/null
 +++ b/mlxrunner/estimate.go
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,380 @@
 +package mlxrunner
 +
 +import (
@@ -234,6 +237,20 @@ index 0000000..4b57e70
 +	// compressed KV and the rope keys as one head.
 +	KVLoraRank    int `json:"kv_lora_rank"`
 +	QKRopeHeadDim int `json:"qk_rope_head_dim"`
++
++	// Sparse attention indexer (glm5). IndexerTypes is per layer: "full"
++	// layers cache index keys beside the latent, "shared" layers reuse the
++	// selection of the last full one.
++	IndexerTypes []string `json:"indexer_types"`
++	IndexHeadDim int      `json:"index_head_dim"`
++	IndexKPool   int      `json:"index_kpool"`
++
++	// Kimi delta attention state (glm5 Flash).
++	LinearAttn struct {
++		NumHeads            int `json:"num_heads"`
++		HeadDim             int `json:"head_dim"`
++		ShortConvKernelSize int `json:"short_conv_kernel_size"`
++	} `json:"linear_attn_config"`
 +}
 +
 +type layerKind int
@@ -280,10 +297,11 @@ index 0000000..4b57e70
 +		estimate.NumCtx = cfg.MaxPositionEmbeddings
 +	}
 +
-+	for _, kind := range cfg.layerKinds() {
++	for i, kind := range cfg.layerKinds() {
 +		switch kind {
 +		case layerFullAttention:
 +			estimate.KVCache += cfg.attentionBytes(estimate.NumCtx, cfg.fullHeadDim())
++			estimate.KVCache += cfg.indexerBytes(i, estimate.NumCtx)
 +		case layerSlidingAttention:
 +			estimate.KVCache += cfg.attentionBytes(min(estimate.NumCtx, cfg.SlidingWindow), cfg.headDim())
 +		case layerRecurrent:
@@ -467,12 +485,40 @@ index 0000000..4b57e70
 +	return uint64(tokens) * perToken
 +}
 +
++// indexerBytes is what layer i of a sparse-attention model caches beside
++// its latent for tokens of context. GLM 5 puts it in the cache's values
++// slot: the index keys on a full layer, with a pooling gate of the same
++// width when keys are pooled, and one placeholder element on a shared layer.
++func (cfg *kvConfig) indexerBytes(i, tokens int) uint64 {
++	if tokens <= 0 || len(cfg.IndexerTypes) != cfg.NumHiddenLayers {
++		return 0
++	}
++
++	width := 1
++	if cfg.IndexerTypes[i] == "full" {
++		width = cfg.IndexHeadDim
++		if cfg.IndexKPool > 1 {
++			width *= 2
++		}
++	}
++
++	return uint64(tokens) * uint64(width) * cfg.elementSize()
++}
++
 +// recurrentBytes is one layer's fixed state: a convolution tail in the
 +// activation dtype and a float32 recurrent state, mirroring
 +// cache.NewRecurrentCache's arguments in each architecture.
 +func (cfg *kvConfig) recurrentBytes() uint64 {
 +	var convTail, convDim, stateElems int
++	convElementSize := cfg.elementSize()
 +	switch {
++	case cfg.LinearAttn.ShortConvKernelSize > 0:
++		heads, width := cfg.LinearAttn.NumHeads, cfg.LinearAttn.HeadDim
++		convTail = cfg.LinearAttn.ShortConvKernelSize - 1
++		convDim = 3 * heads * width
++		stateElems = heads * width * width
++		// Kimi delta attention keeps its convolution tail in float32.
++		convElementSize = 4
 +	case cfg.LinearConvKernelDim > 0:
 +		convTail = cfg.LinearConvKernelDim - 1
 +		convDim = 2*cfg.LinearNumKeyHeads*cfg.LinearKeyHeadDim + cfg.LinearNumValueHeads*cfg.LinearValueHeadDim
@@ -489,14 +535,14 @@ index 0000000..4b57e70
 +		return 0
 +	}
 +
-+	return uint64(convTail)*uint64(convDim)*cfg.elementSize() + uint64(stateElems)*4
++	return uint64(convTail)*uint64(convDim)*convElementSize + uint64(stateElems)*4
 +}
 diff --git a/mlxrunner/estimate_test.go b/mlxrunner/estimate_test.go
 new file mode 100644
-index 0000000..d73e4cc
+index 0000000..4ae5ad2
 --- /dev/null
 +++ b/mlxrunner/estimate_test.go
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,309 @@
 +package mlxrunner
 +
 +import (
@@ -720,6 +766,56 @@ index 0000000..d73e4cc
 +	}
 +	if want := uint64(2 * (512 + 64) * 2 * 1000); got.KVCache != want {
 +		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
++	}
++}
++
++func TestPredictMemorySparseIndexer(t *testing.T) {
++	// GLM 5: a full layer caches its index keys beside the latent, and a
++	// shared layer one placeholder element.
++	config := `{
++		"num_hidden_layers": 3,
++		"num_attention_heads": 64,
++		"kv_lora_rank": 512,
++		"qk_rope_head_dim": 64,
++		"index_head_dim": 128,
++		"indexer_types": ["full", "shared", "shared"],
++		"dtype": "bfloat16"
++	}`
++	got, err := predictMemory(testManifest(1), []byte(config), 1000)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := uint64((3*(512+64) + 128 + 2*1) * 2 * 1000); got.KVCache != want {
++		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
++	}
++}
++
++func TestPredictMemoryPooledIndexerAndDeltaAttention(t *testing.T) {
++	// GLM 5 Flash: pooled index keys carry a gate of the same width, and
++	// the linear layers keep a float32 convolution tail and state whose
++	// shape sits under linear_attn_config.
++	config := `{"text_config": {
++		"num_hidden_layers": 4,
++		"num_attention_heads": 64,
++		"head_dim": 0,
++		"kv_lora_rank": 512,
++		"qk_rope_head_dim": 0,
++		"index_head_dim": 128,
++		"index_kpool": 4,
++		"indexer_types": ["full", "full", "full", "full"],
++		"layer_types": ["linear_attention", "linear_attention", "linear_attention", "deepseek_sparse_attention"],
++		"linear_attn_config": {"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4},
++		"dtype": "bfloat16"
++	}}`
++	got, err := predictMemory(testManifest(1), []byte(config), 1000)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := uint64((512 + 2*128) * 2 * 1000); got.KVCache != want {
++		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
++	}
++	if want := uint64(3 * (3*3*64*128*4 + 64*128*128*4)); got.Recurrent != want {
++		t.Errorf("Recurrent = %d, want %d", got.Recurrent, want)
 +	}
 +}
 +
