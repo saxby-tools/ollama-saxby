@@ -697,7 +697,7 @@ index bc8366c..37b378e 100644
  	tests := []struct {
  		name         string
 diff --git a/server/sched.go b/server/sched.go
-index 8306e64..83241ad 100644
+index ba35b2b..9a4ccf0 100644
 --- a/server/sched.go
 +++ b/server/sched.go
 @@ -595,7 +595,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De

@@ -27,7 +27,7 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19325
  2 files changed, 101 insertions(+), 22 deletions(-)
 
 diff --git a/server/sched.go b/server/sched.go
-index 83241ad..ae8a0e6 100644
+index 9a4ccf0..41fe4a3 100644
 --- a/server/sched.go
 +++ b/server/sched.go
 @@ -1519,26 +1519,40 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri

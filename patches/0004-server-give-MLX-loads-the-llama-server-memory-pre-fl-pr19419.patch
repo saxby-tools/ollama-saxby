@@ -47,13 +47,13 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19419
  create mode 100644 mlxrunner/estimate_test.go
 
 diff --git a/mlxrunner/client.go b/mlxrunner/client.go
-index 4b32086..e712e6a 100644
+index e523494..7be4a2b 100644
 --- a/mlxrunner/client.go
 +++ b/mlxrunner/client.go
-@@ -27,10 +27,8 @@ import (
- 	"github.com/ollama/ollama/envconfig"
+@@ -28,10 +28,8 @@ import (
  	"github.com/ollama/ollama/format"
  	"github.com/ollama/ollama/llm"
+ 	"github.com/ollama/ollama/logutil"
 -	"github.com/ollama/ollama/manifest"
  	"github.com/ollama/ollama/ml"
  	"github.com/ollama/ollama/mlx"
@@ -61,7 +61,7 @@ index 4b32086..e712e6a 100644
  )
  
  // Client wraps an MLX runner subprocess to implement llm.LlamaServer for LLM models.
-@@ -41,7 +39,8 @@ type Client struct {
+@@ -42,7 +40,8 @@ type Client struct {
  	softContextLength   int // recommended limit to avoid poor performance
  	numCtxAuto          bool
  	memory              atomic.Uint64
@@ -71,7 +71,7 @@ index 4b32086..e712e6a 100644
  	done                chan struct{}
  	doneErr             error // valid after done is closed
  	client              *http.Client
-@@ -71,19 +70,22 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
+@@ -72,19 +71,22 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
  		client:            http.DefaultClient,
  	}
  
@@ -100,7 +100,7 @@ index 4b32086..e712e6a 100644
  // CheckRuntime reports whether an MLX dynamic library was loaded successfully.
  func CheckRuntime() error {
  	if _, err := mlx.LoadedLibraryPath(); err != nil {
-@@ -701,15 +703,23 @@ func (c *Client) currentMemory() uint64 {
+@@ -703,15 +705,23 @@ func (c *Client) currentMemory() uint64 {
  	return c.memory.Load()
  }
  
@@ -853,7 +853,7 @@ index 0000000..4ae5ad2
 +	}
 +}
 diff --git a/server/sched.go b/server/sched.go
-index ae8a0e6..ae9551e 100644
+index 41fe4a3..70f390b 100644
 --- a/server/sched.go
 +++ b/server/sched.go
 @@ -76,11 +76,28 @@ type Scheduler struct {
@@ -913,7 +913,7 @@ index ae8a0e6..ae9551e 100644
 +			}
  		}
  		if err != nil {
- 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
+ 			slog.Warn("failed to create server", "model", req.model.ShortName, "error", err)
 @@ -865,6 +895,42 @@ func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
  	return uint64(opts.NumGPU) < f.KV().BlockCount()+1
  }
