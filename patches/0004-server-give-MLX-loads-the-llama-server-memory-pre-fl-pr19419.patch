@@ -30,19 +30,23 @@ reserved. For qwen3.8:27b the prediction is 41 GiB.
 GLM 5 also caches sparse-indexer keys beside its latent, and its Flash
 variant a float32 delta-attention state; both are counted.
 
+NemoChonk keeps Mistral's params.json as its config, with its own names
+for the same fields; they are mapped onto the shared ones, and its
+index keys and Gated DeltaProduct state are counted.
+
 The runner's compute buffers and MLX's allocator cache are still not
 counted, as for llama-server; the 20% headroom covers them.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Ollama-PR: https://github.com/ollama/ollama/pull/19419
 ---
- mlxrunner/client.go        |  32 ++--
+ mlxrunner/client.go        |  32 ++-
  mlxrunner/client_test.go   |  14 ++
- mlxrunner/estimate.go      | 380 +++++++++++++++++++++++++++++++++++++
- mlxrunner/estimate_test.go | 309 ++++++++++++++++++++++++++++++
- server/sched.go            |  68 ++++++-
- server/sched_test.go       | 121 ++++++++++++
- 6 files changed, 912 insertions(+), 12 deletions(-)
+ mlxrunner/estimate.go      | 448 +++++++++++++++++++++++++++++++++++++
+ mlxrunner/estimate_test.go | 396 ++++++++++++++++++++++++++++++++
+ server/sched.go            |  68 +++++-
+ server/sched_test.go       | 121 ++++++++++
+ 6 files changed, 1067 insertions(+), 12 deletions(-)
  create mode 100644 mlxrunner/estimate.go
  create mode 100644 mlxrunner/estimate_test.go
 
@@ -153,10 +157,10 @@ index 487a92f..63e1285 100644
  		thoughtOpen int32 = iota
 diff --git a/mlxrunner/estimate.go b/mlxrunner/estimate.go
 new file mode 100644
-index 0000000..993c57d
+index 0000000..6acce3b
 --- /dev/null
 +++ b/mlxrunner/estimate.go
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,448 @@
 +package mlxrunner
 +
 +import (
@@ -251,6 +255,34 @@ index 0000000..993c57d
 +		HeadDim             int `json:"head_dim"`
 +		ShortConvKernelSize int `json:"short_conv_kernel_size"`
 +	} `json:"linear_attn_config"`
++
++	// Mistral's native params.json (nemochonk), which names the shared
++	// fields its own way and counts sublayers: each character of
++	// hybrid_layer_pattern is a mixer or a feed-forward.
++	Dim        int `json:"dim"`
++	NumLayers  int `json:"n_layers"`
++	NumHeads   int `json:"n_heads"`
++	NumKVHeads int `json:"n_kv_heads"`
++	// HybridLayerPattern is a string here and a list in other families,
++	// so it is decoded only once the config is known to be Mistral's.
++	HybridLayerPattern json.RawMessage `json:"hybrid_layer_pattern"`
++
++	// Gated DeltaProduct state (nemochonk).
++	GDP struct {
++		NumQKHeads     int `json:"n_qk_heads"`
++		NumVHeads      int `json:"n_v_heads"`
++		QKHeadDim      int `json:"qk_head_dim"`
++		VHeadDim       int `json:"v_head_dim"`
++		ConvKernelSize int `json:"conv_kernel_size"`
++		NumHouseholder int `json:"num_householder"`
++	} `json:"gdp"`
++
++	// Sparse attention indexer (nemochonk): with a top-k, every
++	// attention sublayer stores an index key after each token's value.
++	DSA struct {
++		TopK    int `json:"topk"`
++		HeadDim int `json:"head_dim"`
++	} `json:"dsa"`
 +}
 +
 +type layerKind int
@@ -344,7 +376,29 @@ index 0000000..993c57d
 +		}
 +	}
 +
++	cfg.adoptMistralNames()
++
 +	return cfg, nil
++}
++
++// adoptMistralNames maps Mistral's native field names onto the shared
++// ones. Its pattern uses the characters of hybrid_override_pattern: M is a
++// recurrent mixer, * is attention, - and E are feed-forwards.
++func (cfg *kvConfig) adoptMistralNames() {
++	if cfg.NumHiddenLayers > 0 || cfg.NumLayers <= 0 {
++		return
++	}
++
++	var pattern string
++	if err := json.Unmarshal(cfg.HybridLayerPattern, &pattern); err != nil || pattern == "" {
++		return
++	}
++
++	cfg.NumHiddenLayers = cfg.NumLayers
++	cfg.HybridOverridePattern = pattern
++	cfg.HiddenSize = cfg.Dim
++	cfg.NumAttentionHeads = cfg.NumHeads
++	cfg.NumKeyValueHeads = cfg.NumKVHeads
 +}
 +
 +// layerKinds returns what each layer caches, following the rules the
@@ -489,8 +543,19 @@ index 0000000..993c57d
 +// its latent for tokens of context. GLM 5 puts it in the cache's values
 +// slot: the index keys on a full layer, with a pooling gate of the same
 +// width when keys are pooled, and one placeholder element on a shared layer.
++//
++// NemoChonk stores one index key after each token's value on every
++// attention sublayer, when the indexer has a top-k.
 +func (cfg *kvConfig) indexerBytes(i, tokens int) uint64 {
-+	if tokens <= 0 || len(cfg.IndexerTypes) != cfg.NumHiddenLayers {
++	if tokens <= 0 {
++		return 0
++	}
++
++	if cfg.GDP.ConvKernelSize > 0 && cfg.DSA.TopK > 0 {
++		return uint64(tokens) * uint64(cfg.DSA.HeadDim) * cfg.elementSize()
++	}
++
++	if len(cfg.IndexerTypes) != cfg.NumHiddenLayers {
 +		return 0
 +	}
 +
@@ -519,6 +584,13 @@ index 0000000..993c57d
 +		stateElems = heads * width * width
 +		// Kimi delta attention keeps its convolution tail in float32.
 +		convElementSize = 4
++	case cfg.GDP.ConvKernelSize > 0:
++		// The convolution runs over q and, for every Householder
++		// step, a key and a value per head.
++		gdp := cfg.GDP
++		convTail = gdp.ConvKernelSize - 1
++		convDim = (1+gdp.NumHouseholder)*gdp.NumQKHeads*gdp.QKHeadDim + gdp.NumHouseholder*gdp.NumVHeads*gdp.VHeadDim
++		stateElems = gdp.NumVHeads * gdp.VHeadDim * gdp.QKHeadDim
 +	case cfg.LinearConvKernelDim > 0:
 +		convTail = cfg.LinearConvKernelDim - 1
 +		convDim = 2*cfg.LinearNumKeyHeads*cfg.LinearKeyHeadDim + cfg.LinearNumValueHeads*cfg.LinearValueHeadDim
@@ -539,10 +611,10 @@ index 0000000..993c57d
 +}
 diff --git a/mlxrunner/estimate_test.go b/mlxrunner/estimate_test.go
 new file mode 100644
-index 0000000..4ae5ad2
+index 0000000..dc04e89
 --- /dev/null
 +++ b/mlxrunner/estimate_test.go
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,396 @@
 +package mlxrunner
 +
 +import (
@@ -816,6 +888,93 @@ index 0000000..4ae5ad2
 +	}
 +	if want := uint64(3 * (3*3*64*128*4 + 64*128*128*4)); got.Recurrent != want {
 +		t.Errorf("Recurrent = %d, want %d", got.Recurrent, want)
++	}
++}
++
++func TestPredictMemoryMistralNative(t *testing.T) {
++	// NemoChonk keeps Mistral's params.json as its config: n_layers
++	// counts sublayers, and hybrid_layer_pattern gives each one as M (a
++	// Gated DeltaProduct mixer), * (sparse attention over one KV head)
++	// or a feed-forward (- or E) that caches nothing.
++	config := `{
++		"architectures": ["NemoChonkForCausalLM"],
++		"model_type": "nemochonk",
++		"dim": 64,
++		"n_layers": 8,
++		"head_dim": 16,
++		"n_heads": 4,
++		"n_kv_heads": 1,
++		"max_position_embeddings": 4096,
++		"hybrid_layer_pattern": "M-M*EM*-",
++		"dsa": {"topk": 8, "n_heads": 2, "head_dim": 32},
++		"gdp": {
++			"n_qk_heads": 2,
++			"n_v_heads": 2,
++			"qk_head_dim": 32,
++			"v_head_dim": 16,
++			"conv_kernel_size": 4,
++			"num_householder": 2
++		}
++	}`
++	got, err := predictMemory(testManifest(1), []byte(config), 1024)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	// Two attention sublayers, each a key and a value of one head of 16
++	// with the 32-wide index key stored after the value.
++	if want := uint64(2 * (2*16 + 32) * 2 * 1024); got.KVCache != want {
++		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
++	}
++
++	// Three GDP sublayers, each a conv tail of 3 over q plus two keys and
++	// two values per head, and a float32 state of 2 x 16 x 32.
++	convDim := 2*32 + 2*2*32 + 2*2*16
++	if want := uint64(3 * (3*convDim*2 + 2*16*32*4)); got.Recurrent != want {
++		t.Errorf("Recurrent = %d, want %d", got.Recurrent, want)
++	}
++	if got.PrefixCache != 8<<30 {
++		t.Errorf("PrefixCache = %d, want %d", got.PrefixCache, 8<<30)
++	}
++}
++
++func TestPredictMemoryMistralNativeWithoutIndexer(t *testing.T) {
++	// Without a top-k the runner loads no indexer and stores no index key.
++	config := `{
++		"dim": 64,
++		"n_layers": 2,
++		"head_dim": 16,
++		"n_heads": 4,
++		"n_kv_heads": 1,
++		"hybrid_layer_pattern": "*-",
++		"dsa": {"topk": 0, "n_heads": 2, "head_dim": 32},
++		"gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 16, "conv_kernel_size": 4, "num_householder": 2}
++	}`
++	got, err := predictMemory(testManifest(1), []byte(config), 1024)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := uint64(2 * 16 * 2 * 1024); got.KVCache != want {
++		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
++	}
++}
++
++func TestPredictMemoryPatternOfAnotherShape(t *testing.T) {
++	// hybrid_layer_pattern is a list in other families' configs. It must
++	// not fail the estimate, since a failed estimate fails the load.
++	config := `{
++		"num_hidden_layers": 2,
++		"num_attention_heads": 4,
++		"num_key_value_heads": 4,
++		"hidden_size": 256,
++		"hybrid_layer_pattern": [0, 0]
++	}`
++	got, err := predictMemory(testManifest(1), []byte(config), 1024)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := uint64(2 * 2 * 4 * 64 * 2 * 1024); got.KVCache != want {
++		t.Errorf("KVCache = %d, want %d", got.KVCache, want)
 +	}
 +}
 +
