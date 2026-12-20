@@ -46,10 +46,10 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19327
  4 files changed, 609 insertions(+), 17 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index e44a1bf..aab1893 100644
+index 80d5862..ce1e02f 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -2922,25 +2922,220 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+@@ -3064,25 +3064,220 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
  	return total, vram
  }
  

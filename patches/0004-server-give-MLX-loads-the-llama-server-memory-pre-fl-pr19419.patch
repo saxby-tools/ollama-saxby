@@ -51,7 +51,7 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19419
  create mode 100644 mlxrunner/estimate_test.go
 
 diff --git a/mlxrunner/client.go b/mlxrunner/client.go
-index e523494..7be4a2b 100644
+index 243f6d4..cf9c892 100644
 --- a/mlxrunner/client.go
 +++ b/mlxrunner/client.go
 @@ -28,10 +28,8 @@ import (
@@ -104,7 +104,7 @@ index e523494..7be4a2b 100644
  // CheckRuntime reports whether an MLX dynamic library was loaded successfully.
  func CheckRuntime() error {
  	if _, err := mlx.LoadedLibraryPath(); err != nil {
-@@ -703,15 +705,23 @@ func (c *Client) currentMemory() uint64 {
+@@ -729,15 +731,23 @@ func (c *Client) currentMemory() uint64 {
  	return c.memory.Load()
  }
  
@@ -131,10 +131,10 @@ index e523494..7be4a2b 100644
  
  var _ llm.LlamaServer = (*Client)(nil)
 diff --git a/mlxrunner/client_test.go b/mlxrunner/client_test.go
-index 487a92f..63e1285 100644
+index 34558ca..0750be2 100644
 --- a/mlxrunner/client_test.go
 +++ b/mlxrunner/client_test.go
-@@ -159,6 +159,20 @@ func TestRequestGrammar(t *testing.T) {
+@@ -185,6 +185,20 @@ func TestRequestGrammar(t *testing.T) {
  	}
  }
  
