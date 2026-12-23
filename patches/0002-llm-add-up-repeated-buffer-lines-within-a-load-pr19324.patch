@@ -35,18 +35,26 @@ time is logged again at its full new size under memory_update
 (b13448 and later): the latest line stands. Both are read from
 llama.cpp b13494's source, not from a captured load.
 
+A draft model loaded from a file of its own is counted beside its
+target. llama-server prints "loading draft model" before that load,
+and the model line after it continues the pass; it used to start a
+new one, so the draft's values replaced the target's and the runner
+was booked at about the draft alone. Measured with llama-server
+b13494: a load that took 6046 MiB of GPU memory was booked at 3401
+MiB before and 6045 MiB after.
+
 Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 Ollama-PR: https://github.com/ollama/ollama/pull/19324
 ---
- llm/llama_server.go      |  62 ++++++++++-
- llm/llama_server_test.go | 235 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 294 insertions(+), 3 deletions(-)
+ llm/llama_server.go      |  81 ++++++++++-
+ llm/llama_server_test.go | 297 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 375 insertions(+), 3 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index 5a24d3d..86e07a8 100644
+index 5a24d3d..8a1ff50 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -3304,6 +3304,23 @@ type memoryParsingWriter struct {
+@@ -3304,6 +3304,29 @@ type memoryParsingWriter struct {
  	inner   io.Writer
  	runner  *llamaServerRunner
  	buffers map[memoryBufferKey]memoryBuffer
@@ -67,10 +75,16 @@ index 5a24d3d..86e07a8 100644
 +	// restates memory already counted, so the larger value is kept in
 +	// place of the sum. The next model load or context clears it.
 +	sharedCompute bool
++
++	// llama-server says when it loads a draft model from a file of its
++	// own. Those weights and that context's buffers are held beside the
++	// target's, so the model line that follows continues the pass where
++	// it would otherwise start a new one and replace the target's values.
++	draftLoad bool
  }
  
  type memoryBufferKey struct {
-@@ -3314,6 +3331,7 @@ type memoryBufferKey struct {
+@@ -3314,6 +3337,7 @@ type memoryBufferKey struct {
  
  type memoryBuffer struct {
  	bytes uint64
@@ -78,30 +92,42 @@ index 5a24d3d..86e07a8 100644
  }
  
  // deviceFreeRegex matches per-device free VRAM reported at model load time:
-@@ -3327,6 +3345,15 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
+@@ -3327,6 +3351,21 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
  // component so repeated fit/probe values can be replaced by the final load.
  var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
  
-+// memoryLineRegex matches a buffer size line or, with no captures, the line
-+// a draft context prints before its compute buffer lines when it allocates
-+// in its parent's compute buffers (llama.cpp b13338 and later):
++// memoryLineRegex matches a buffer size line or one of two lines that say
++// how to count the buffer lines after it. A draft context prints the first
++// before its compute buffer lines when it allocates in its parent's compute
++// buffers (llama.cpp b13338 and later), and llama-server prints the second
++// before it loads a draft model from a file of its own:
 +//
 +//	sched_new: sharing the compute buffers of the parent context
++//	common_speculative_init_result: loading draft model '/path/to/draft.gguf'
 +//
-+// One regex finds both, so a write that holds many lines keeps their order.
-+var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() + `|sched_new:\s+sharing the compute buffers of the parent context`)
++// One regex finds all three, so a write that holds many lines keeps their
++// order. The two markers are its last two capture groups.
++var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() +
++	`|(sched_new:\s+sharing the compute buffers of the parent context)` +
++	`|(common_speculative_init_result:\s+loading draft model)`)
 +
  var (
  	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
  	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
-@@ -3388,17 +3415,46 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+@@ -3388,17 +3427,53 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
  					w.runner.gpuLayerOverflow += int(overflowing)
  				}
  			}
 -			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
 +			for _, match := range memoryLineRegex.FindAllSubmatch(b, -1) {
 +				if match[1] == nil {
-+					w.sharedCompute = true
++					markers := match[len(match)-2:]
++					if markers[0] != nil {
++						w.sharedCompute = true
++					}
++					if markers[1] != nil {
++						w.draftLoad = true
++					}
 +					continue
 +				}
  				backendName := string(match[2])
@@ -116,10 +142,11 @@ index 5a24d3d..86e07a8 100644
  						kind:      string(match[3]),
 -					}] = memoryBuffer{bytes: uint64(mib * 1024 * 1024)}
 +					}
-+					if key.kind == "model" && w.lastKind != "" && w.lastKind != "model" {
++					if key.kind == "model" && w.lastKind != "" && w.lastKind != "model" && !w.draftLoad {
 +						w.pass++
 +					}
 +					w.lastKind = key.kind
++					w.draftLoad = false
 +
 +					// Weights, or the output buffer a context logs before its
 +					// other buffers, mean what follows is a later context's.
@@ -145,10 +172,10 @@ index 5a24d3d..86e07a8 100644
  				}
  			}
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index 75dd68f..7308ca2 100644
+index 75dd68f..64c0d2e 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
-@@ -3307,6 +3307,217 @@ func TestMemoryParsingWriter(t *testing.T) {
+@@ -3307,6 +3307,279 @@ func TestMemoryParsingWriter(t *testing.T) {
  			wantGPU:   1100 + 2200 + 330 + 10 + 20,
  			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
  		},
@@ -346,6 +373,68 @@ index 75dd68f..7308ca2 100644
 +			wantTotal: 200 + 600 + 30 + 60 + 25,
 +		},
 +		{
++			// Captured from llama-server b13494 on Metal: Voxtral Mini 3B
++			// (q8_0 cache, 8192 context) with a copy of itself as a
++			// draft-simple draft model. The draft's weights and KV cache
++			// are held beside the target's, and it shares the target's
++			// compute buffers. Free GPU memory fell by 6046 MiB, and
++			// llama-server's own breakdown gave the target 2950 MiB and
++			// left 3095 MiB unaccounted: the draft's weights and cache.
++			name: "draft model loaded from its own file adds up",
++			lines: []string{
++				"load_tensors:   CPU_Mapped model buffer size =   216.00 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =   315.01 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
++				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   510.00 MiB\n",
++				"init_rotation:       MTL0 rotation buffer size =     2.34 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
++				"sched_reserve:        CPU compute buffer size =   152.07 MiB\n",
++				"common_speculative_init_result: loading draft model '/models/blobs/sha256-4705be8ec22c'\n",
++				"load_tensors:   CPU_Mapped model buffer size =   216.00 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =   315.01 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
++				"llama_context:        CPU  output buffer size =     0.50 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   960.00 MiB\n",
++				"sched_new: sharing the compute buffers of the parent context\n",
++				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
++				"sched_reserve:        CPU compute buffer size =   152.07 MiB\n",
++			},
++			wantGPU:   2*(315.01+1819.41) + 510 + 960 + 2.34 + 304.04,
++			wantTotal: 2*(315.01+1819.41) + 510 + 960 + 2.34 + 304.04 + 2*216 + 2*0.5 + 152.07,
++		},
++		{
++			// Without the draft line, a model line after other buffers is
++			// still a new load whose values replace the old ones.
++			name: "second load without a draft line still replaces",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   510.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =  1819.41 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   960.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =   304.04 MiB\n",
++			},
++			wantGPU:   1819.41 + 960 + 304.04,
++			wantTotal: 1819.41 + 960 + 304.04,
++		},
++		{
++			// The draft line covers one load. A fit probe that follows is
++			// a new pass again.
++			name: "load after a draft model replaces both",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1000.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   500.00 MiB\n",
++				"common_speculative_init_result: loading draft model '/models/draft.gguf'\n",
++				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =    50.00 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =  2000.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   600.00 MiB\n",
++			},
++			wantGPU:   2000 + 600,
++			wantTotal: 2000 + 600,
++		},
++		{
 +			// llama.cpp b13448 and later log a compute buffer again, at
 +			// its full new size, each time the memory module grows it at
 +			// run time. The latest line stands; summing them would raise
@@ -366,7 +455,7 @@ index 75dd68f..7308ca2 100644
  		{
  			name: "rc21 fit probe accounting",
  			lines: []string{
-@@ -3664,6 +3875,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
+@@ -3664,6 +3937,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
  			wantTotalMiB: 368.50 + 129.49 + 0.75 + 32.50 + 47.50 + 20.76 + 24.51,
  			wantVRAMMiB:  366.80 + 47.50 + 20.76,
  		},
