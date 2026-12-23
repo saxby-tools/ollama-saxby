@@ -1,8 +1,8 @@
 #  Maintaining
 
-The checklist for the recurring maintainer pass. Everything here is
-read-only until the last section; nothing in it loads a model or
-restarts a service without saying so.
+The checklist for the recurring maintainer pass. Nothing in it loads
+a model. One step restarts a service: step 5 moves this Mac's Ollama
+to the pin, and only while no model is loaded.
 
 This is not a fork. Every patch is a commit on an open PR against
 ollama/ollama, and the patch set exists only until upstream releases
@@ -16,6 +16,7 @@ each one. One patch per PR is the rule.
 | PR branches | github.com/saxby-tools/ollama, a GitHub fork that exists to hold PR heads; its `main` stays equal to upstream, the upstream branches it was forked with are left alone, and Actions are off |
 | Local Ollama clone | `~/Workspaces/ollama`: remote `origin` is ollama/ollama, remote `saxby` is the PR-branch fork, remote `fork` is the older personal fork that still holds the three PRs opened from it |
 | Production binary | `~/.local/opt/ollama-saxby/current/bin/ollama`, started by the `local.ollama` LaunchAgent, log at `/opt/homebrew/var/log/ollama.log` |
+| `ollama` in the shell | `~/.local/bin/ollama`, a link to the production binary. It sits ahead of Homebrew's `/opt/homebrew/bin/ollama` on the path, so the client is always the build the server runs |
 
 ##  Each pass
 
@@ -59,31 +60,58 @@ each one. One patch per PR is the rule.
    is the usual cause, since several patches mirror its allocation or
    parse its log.
 
-5. **Production version.** Compare the running build with the pin:
+5. **Production version.** This Mac runs the pin, and this step is
+   what keeps it there. Do it last, after the pass's final push, and
+   do not hand it back as commands to run. Compare the installed build
+   and the running server with `ollama.version`:
 
    ```bash
    ~/.local/opt/ollama-saxby/current/bin/ollama --version
    ```
 
+   ```bash
+   curl -s http://127.0.0.1:11434/api/version
+   ```
+
    The version reads `<tag>+saxby.<patch set id>`; the id is a hash of
    the patch files, so a refresh that only renumbers headers changes it
    too. Rebuild and restart when the pin moved or a patch's diff
-   changed, not for a header-only refresh. Both touch the running
-   service, so say so before doing them:
+   changed, not for a header-only refresh.
+
+   **Build.** Two to four minutes at full CPU. It installs into a new
+   folder and moves `current`; the old folder stays for rollback, and
+   the running server keeps its old binary until restarted:
 
    ```bash
    ./build.sh
    ```
 
+   Exit 4 means an Xcode update removed the Metal Toolchain. Download
+   it, about 840 MB from Apple, and build again. Never pass `--no-mlx`
+   to get past it:
+
+   ```bash
+   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+       xcodebuild -downloadComponent MetalToolchain
+   ```
+
+   **Restart, only when no model is loaded.** A restart unloads every
+   model and cuts off a request in flight:
+
+   ```bash
+   curl -s http://127.0.0.1:11434/api/ps
+   ```
+
+   `{"models":[]}` means go. Anything else: leave the build installed,
+   skip the restart and say so in the report. The installed build and
+   the running server then disagree, and the next pass restarts.
+
    ```bash
    launchctl kickstart -k gui/$(id -u)/local.ollama
    ```
 
-   `build.sh` installs into a new folder and moves `current`; the old
-   folder stays for rollback.
-
-   `kickstart` reports success even when the launch fails, so confirm
-   the running version afterwards:
+   **Confirm.** `kickstart` reports success even when the launch
+   fails, so read the running version afterwards:
 
    ```bash
    curl -s http://127.0.0.1:11434/api/version
@@ -93,6 +121,18 @@ each one. One patch per PR is the rule.
    refused the first launch of a new build (`OS_REASON_CODESIGNING`,
    launch constraint violation) and launchd started it again 10
    seconds later; issue 2 tracks why.
+
+   **Roll back** if the new build still does not answer after a
+   minute. Point `current` at the folder it left, restart, confirm the
+   old version answers, and put the failure first in the report with
+   the tail of `/opt/homebrew/var/log/ollama.log`:
+
+   ```bash
+   ln -sfn <previous folder name> ~/.local/opt/ollama-saxby/current
+   ```
+
+   The version check shows the server started. It does not show a
+   model loads; this step loads none.
 
 ##  Adding or regenerating a patch
 
