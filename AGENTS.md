@@ -47,7 +47,9 @@ gh pr list --repo ollama/ollama --author nikolowry --state all \
     --json number,state,mergeable,headRepositoryOwner,reviews,comments
 ```
 
-That lists PRs from both forks. For each open one, look at:
+That lists our PRs from both forks. PRs other people open against
+the forks are a separate list; `MAINTAINING.md` step 1 has the
+commands and what to do with one. For each open PR of ours, look at:
 
 - `mergeable`. `CONFLICTING` means the branch needs a rebase on
   `origin/main` now, whether or not a release has shipped the change.
@@ -60,6 +62,24 @@ That lists PRs from both forks. For each open one, look at:
 
 Ollama runs CI on a fork's PR only after a maintainer approves it, so
 "no checks" is normal and says nothing about the code.
+
+##  Who decides
+
+The maintainer does not read Ollama's or llama.cpp's code and has
+handed the technical calls to the agent. Decide them. A patch that
+estimates wrong is fixed on its PR branch in the pass that finds it,
+whether it runs low or high, with a test and a note in the PR's
+description of what was read and what was measured. "Awaiting the
+maintainer" is not a state a code fix can be in: two fixes sat in
+that state for a week in December 2026, beside a correct outside
+contribution that sat for 24 days.
+
+What still goes to the maintainer, as a draft and one question:
+opening or closing a PR or an issue on ollama/ollama, replying to or
+closing someone else's PR, and loading a model to measure something.
+
+A finding that turns out wrong is closed in the notes with the
+reason, so the next pass does not raise it again.
 
 ##  Rules that are easy to break
 
