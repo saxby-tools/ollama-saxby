@@ -36,20 +36,27 @@ Measured against llama-server, q8_0 cache:
 The compute graph and the recurrent state of hybrid models are still
 not counted; the scheduler's 20% headroom covers them.
 
+The context is padded as llama_context pads it: the total to 256
+cells, then each parallel sequence to 256. An unaligned context was
+sized low before: 2049 tokens allocate 2304 cells. Contributed by
+yezhengli-Mr9 in nikolowry/ollama#1, with the buffers llama-server
+allocated for Qwen2.5-Coder 1.5B.
+
 Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Co-Authored-By: yezhengli-Mr9 <16505983+yezhengli-Mr9@users.noreply.github.com>
 Ollama-PR: https://github.com/ollama/ollama/pull/19327
 ---
- llm/llama_server.go      | 221 ++++++++++++++++++++--
- llm/llama_server_test.go | 395 +++++++++++++++++++++++++++++++++++++++
+ llm/llama_server.go      | 226 +++++++++++++++++++--
+ llm/llama_server_test.go | 429 +++++++++++++++++++++++++++++++++++++++
  server/sched.go          |   8 +-
  server/sched_test.go     |   2 +
- 4 files changed, 609 insertions(+), 17 deletions(-)
+ 4 files changed, 648 insertions(+), 17 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index 80d5862..ce1e02f 100644
+index 80d5862..5a24d3d 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -3064,25 +3064,220 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+@@ -3064,25 +3064,225 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
  	return total, vram
  }
  
@@ -87,7 +94,8 @@ index 80d5862..ce1e02f 100644
 +// no KV heads (recurrent layers in hybrid models) store nothing, as do the
 +// layers kvCacheLayers rules out. Layers marked in sliding_window_pattern
 +// store only the window, and non-causal models (embedding encoders) keep no
-+// cache at all.
++// cache at all. Context padding follows partitioned caches, conservatively
++// covering the unified caches used for decision requests.
 +func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDraft bool, cacheType string) uint64 {
 +	if !kv.Bool("attention.causal", true) {
 +		return 0
@@ -120,6 +128,10 @@ index 80d5862..ce1e02f 100644
 +	}
 +
 +	cells := uint64(max(numCtx, 0))
++	// llama_context pads the total context, then each parallel sequence.
++	sequences := uint64(max(numParallel, 1))
++	cells = (cells + 255) / 256 * 256
++	cells = (cells/sequences + 255) / 256 * 256 * sequences
 +	ubatch := uint64(max(llamaServerMaxUbatch, numBatch))
 +	swaCells := min(cells, uint64(max(numParallel, 1))*(window+ubatch))
 +	swaCells = (swaCells + 255) / 256 * 256
@@ -284,7 +296,7 @@ index 80d5862..ce1e02f 100644
  
  // memoryParsingWriter wraps an io.Writer and parses llama-server log output
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index bc8366c..37b378e 100644
+index bc8366c..75dd68f 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
 @@ -8,6 +8,7 @@ import (
@@ -295,7 +307,7 @@ index bc8366c..37b378e 100644
  	"net"
  	"net/http"
  	"net/http/httptest"
-@@ -4210,6 +4211,400 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
+@@ -4210,6 +4211,434 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
  	}
  }
  
@@ -347,19 +359,19 @@ index bc8366c..37b378e 100644
 +		want        uint64
 +	}{
 +		{
-+			// 2 layers * (2 heads * 16 K + 2 heads * 16 V) * 100 cells * 2 bytes
++			// 2 layers * (2 heads * 16 K + 2 heads * 16 V) * 256 padded cells * 2 bytes
 +			name: "dense f16", kv: dense, numCtx: 100, numParallel: 1,
-+			want: 25600,
++			want: 65536,
 +		},
 +		{
 +			name: "dense q8_0", kv: dense, numCtx: 100, numParallel: 1, cacheType: "q8_0",
-+			want: 25600 * 34 / 64,
++			want: 65536 * 34 / 64,
 +		},
 +		{
 +			name:   "head_count_kv defaults to head_count",
 +			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": nil}),
 +			numCtx: 100, numParallel: 1,
-+			want: 2 * (4*16 + 4*16) * 100 * 2,
++			want: 2 * (4*16 + 4*16) * 256 * 2,
 +		},
 +		{
 +			name: "key and value length override embedding over heads",
@@ -368,26 +380,26 @@ index bc8366c..37b378e 100644
 +				"llama.attention.value_length": uint32(8),
 +			}),
 +			numCtx: 100, numParallel: 1, cacheType: "q8_0",
-+			want: 2 * (2*32 + 2*8) * 100 * 34 / 32,
++			want: 2 * (2*32 + 2*8) * 256 * 34 / 32,
 +		},
 +		{
 +			name:   "layers without kv heads hold nothing",
 +			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": []uint32{0, 2}}),
 +			numCtx: 100, numParallel: 1, cacheType: "q8_0",
-+			want: (2*16 + 2*16) * 100 * 34 / 32,
++			want: (2*16 + 2*16) * 256 * 34 / 32,
 +		},
 +		{
 +			// f16 may run without flash attention, which pads V to the widest layer.
 +			name:   "unquantized v pads to the widest layer",
 +			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": []uint32{1, 4}}),
 +			numCtx: 100, numParallel: 1,
-+			want: ((1*16 + 4*16) + (4*16 + 4*16)) * 100 * 2,
++			want: ((1*16 + 4*16) + (4*16 + 4*16)) * 256 * 2,
 +		},
 +		{
 +			name:   "quantized v keeps each layer's width",
 +			kv:     with(dense, gguftest.KV{"llama.attention.head_count_kv": []uint32{1, 4}}),
 +			numCtx: 100, numParallel: 1, cacheType: "q8_0",
-+			want: ((1*16 + 1*16) + (4*16 + 4*16)) * 100 * 34 / 32,
++			want: ((1*16 + 1*16) + (4*16 + 4*16)) * 256 * 34 / 32,
 +		},
 +		{
 +			// Sliding layer: window 256 + batch 2048 = 2304 cells.
@@ -451,6 +463,40 @@ index bc8366c..37b378e 100644
 +	}
 +}
 +
++func TestPredictKVCacheContextPadding(t *testing.T) {
++	kv := loadTestGGUF(t, gguftest.KV{
++		"general.architecture":          "qwen2",
++		"qwen2.block_count":             uint32(28),
++		"qwen2.embedding_length":        uint32(1536),
++		"qwen2.attention.head_count":    uint32(12),
++		"qwen2.attention.head_count_kv": uint32(2),
++	}).KV()
++
++	// CPU llama-server b12808 allocates these buffers for Qwen2.5-Coder 1.5B.
++	cases := []struct {
++		name      string
++		context   int
++		parallel  int
++		cacheType string
++		want      uint64
++	}{
++		{"aligned f16", 2048, 1, "f16", 56 << 20},
++		{"unaligned f16", 2049, 1, "f16", 63 << 20},
++		{"unaligned q8_0", 2049, 1, "q8_0", 35094528},
++		{"unaligned q4_0", 2049, 1, "q4_0", 18579456},
++		{"aligned parallel", 4096, 2, "f16", 112 << 20},
++		{"unaligned parallel", 4098, 2, "f16", 126 << 20},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got := predictKVCache(kv, tc.context, tc.parallel, 0, false, tc.cacheType)
++			if got != tc.want {
++				t.Errorf("predictKVCache() = %d, want allocated buffer %d", got, tc.want)
++			}
++		})
++	}
++}
++
 +// TestPredictKVCacheGemma4 checks the estimate against what llama-server
 +// allocated for gemma4:31b at 262144 context with a q8_0 cache and -ub 2048,
 +// the largest automatic batch: 10880 MiB for the 10 full layers plus 1275 MiB
@@ -500,9 +546,9 @@ index bc8366c..37b378e 100644
 +
 +// TestPredictKVCacheLayers covers the layers llama.cpp gives no KV cache of
 +// their own. Every fixture layer has 2 KV heads of 16 keys and 16 values, so
-+// at 100 cells and f16 a layer with a cache holds 12800 bytes.
++// at 256 padded cells and f16 a layer with a cache holds 32768 bytes.
 +func TestPredictKVCacheLayers(t *testing.T) {
-+	const perLayer = (2*16 + 2*16) * 100 * 2
++	const perLayer = (2*16 + 2*16) * 256 * 2
 +
 +	model := func(arch string, layers uint32, extra gguftest.KV) gguftest.KV {
 +		kv := gguftest.KV{
@@ -604,7 +650,7 @@ index bc8366c..37b378e 100644
 +				"attention.key_length_mla":   uint32(8),
 +				"attention.value_length_mla": uint32(8),
 +			}),
-+			want: 2 * (2 * 16) * 100 * 2,
++			want: 2 * (2 * 16) * 256 * 2,
 +		},
 +		{
 +			name: "mla keys keep V on architectures with an indexer cache",

@@ -27,18 +27,26 @@ prints several CPU_Mapped model lines in one load (ollama/ollama#20154);
 a case captured on an RX 560X covers it, including the mmap overlap
 trim after the sum.
 
+Two lines restate memory and are not added. A draft context that
+allocates in its parent's compute buffers (llama.cpp b13338 and
+later) says so, then prints the shared pool's size under the parent's
+key: the larger value is kept. A compute buffer that grows at run
+time is logged again at its full new size under memory_update
+(b13448 and later): the latest line stands. Both are read from
+llama.cpp b13494's source, not from a captured load.
+
 Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 Ollama-PR: https://github.com/ollama/ollama/pull/19324
 ---
- llm/llama_server.go      | 25 ++++++++++-
- llm/llama_server_test.go | 95 ++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 118 insertions(+), 2 deletions(-)
+ llm/llama_server.go      |  62 ++++++++++-
+ llm/llama_server_test.go | 235 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 294 insertions(+), 3 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index ce1e02f..5f5a947 100644
+index 5a24d3d..86e07a8 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -3299,6 +3299,16 @@ type memoryParsingWriter struct {
+@@ -3304,6 +3304,23 @@ type memoryParsingWriter struct {
  	inner   io.Writer
  	runner  *llamaServerRunner
  	buffers map[memoryBufferKey]memoryBuffer
@@ -52,10 +60,17 @@ index ce1e02f..5f5a947 100644
 +	// fit probe's buffers give way to the final load's.
 +	pass     int
 +	lastKind string
++
++	// A draft context that allocates in its parent's compute buffers says
++	// so, then prints the size of that shared pool under the parent's key.
++	// While sharedCompute is set, a repeated sched_reserve compute line
++	// restates memory already counted, so the larger value is kept in
++	// place of the sum. The next model load or context clears it.
++	sharedCompute bool
  }
  
  type memoryBufferKey struct {
-@@ -3309,6 +3319,7 @@ type memoryBufferKey struct {
+@@ -3314,6 +3331,7 @@ type memoryBufferKey struct {
  
  type memoryBuffer struct {
  	bytes uint64
@@ -63,7 +78,34 @@ index ce1e02f..5f5a947 100644
  }
  
  // deviceFreeRegex matches per-device free VRAM reported at model load time:
-@@ -3389,11 +3400,21 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+@@ -3327,6 +3345,15 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
+ // component so repeated fit/probe values can be replaced by the final load.
+ var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+ 
++// memoryLineRegex matches a buffer size line or, with no captures, the line
++// a draft context prints before its compute buffer lines when it allocates
++// in its parent's compute buffers (llama.cpp b13338 and later):
++//
++//	sched_new: sharing the compute buffers of the parent context
++//
++// One regex finds both, so a write that holds many lines keeps their order.
++var memoryLineRegex = regexp.MustCompile(bufferSizeRegex.String() + `|sched_new:\s+sharing the compute buffers of the parent context`)
++
+ var (
+ 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
+ 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
+@@ -3388,17 +3415,46 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+ 					w.runner.gpuLayerOverflow += int(overflowing)
+ 				}
+ 			}
+-			for _, match := range bufferSizeRegex.FindAllSubmatch(b, -1) {
++			for _, match := range memoryLineRegex.FindAllSubmatch(b, -1) {
++				if match[1] == nil {
++					w.sharedCompute = true
++					continue
++				}
+ 				backendName := string(match[2])
+ 				if mib, err := strconv.ParseFloat(string(match[4]), 64); err == nil {
  					if w.buffers == nil {
  						w.buffers = make(map[memoryBufferKey]memoryBuffer)
  					}
@@ -79,19 +121,34 @@ index ce1e02f..5f5a947 100644
 +					}
 +					w.lastKind = key.kind
 +
++					// Weights, or the output buffer a context logs before its
++					// other buffers, mean what follows is a later context's.
++					if key.kind == "model" || key.kind == "output" {
++						w.sharedCompute = false
++					}
++
 +					bytes := uint64(mib * 1024 * 1024)
 +					if prev, ok := w.buffers[key]; ok && prev.pass == w.pass {
-+						bytes += prev.bytes
++						switch {
++						case key.component == "memory_update":
++							// A buffer that grows at run time is logged at
++							// its full new size each time, not as a chunk.
++							bytes = max(bytes, prev.bytes)
++						case w.sharedCompute && key.kind == "compute" && key.component == "sched_reserve":
++							bytes = max(bytes, prev.bytes)
++						default:
++							bytes += prev.bytes
++						}
 +					}
 +					w.buffers[key] = memoryBuffer{bytes: bytes, pass: w.pass}
  					w.updateRunnerMemoryLocked()
  				}
  			}
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index 37b378e..6585553 100644
+index 75dd68f..7308ca2 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
-@@ -3307,6 +3307,77 @@ func TestMemoryParsingWriter(t *testing.T) {
+@@ -3307,6 +3307,217 @@ func TestMemoryParsingWriter(t *testing.T) {
  			wantGPU:   1100 + 2200 + 330 + 10 + 20,
  			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
  		},
@@ -166,10 +223,150 @@ index 37b378e..6585553 100644
 +			wantGPU:   200 + 200 + 600 + 2 + 60 + 2 + 45,
 +			wantTotal: 200 + 200 + 600 + 2 + 60 + 2 + 45,
 +		},
++		{
++			// This case and the five after it are built from llama.cpp
++			// b13494's format strings, not captured from a run. A draft
++			// context (here MTP on the target's own weights) that allocates
++			// in its parent's compute buffers says so in sched_new, then
++			// prints the size of the shared pool under the parent's key.
++			// Its output and KV buffers are its own.
++			name: "draft context sharing the parent's compute buffers",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++				"common_speculative_init_result: creating MTP draft context against the target model 'model.gguf'\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_new: sharing the compute buffers of the parent context\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++			},
++			wantGPU:   1102.52 + 10880 + 340 + 3575,
++			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3575,
++		},
++		{
++			// The draft's first reservation can grow the shared pool, and a
++			// later reservation by either context prints the pool again
++			// without the sched_new line.
++			name: "shared compute buffers grow and are reserved again",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_new: sharing the compute buffers of the parent context\n",
++				"sched_reserve:       MTL0 compute buffer size =  3600.25 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_reserve:       MTL0 compute buffer size =  3600.25 MiB\n",
++			},
++			wantGPU:   1102.52 + 10880 + 340 + 3600.25,
++			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3600.25,
++		},
++		{
++			name: "draft context sharing compute buffers in one write",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n" +
++					"llama_context:        CPU  output buffer size =     1.00 MiB\n" +
++					"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n" +
++					"sched_reserve: reserving ...\n" +
++					"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n" +
++					"llama_context:        CPU  output buffer size =     1.00 MiB\n" +
++					"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n" +
++					"sched_reserve: reserving ...\n" +
++					"sched_new: sharing the compute buffers of the parent context\n" +
++					"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++			},
++			wantGPU:   1102.52 + 10880 + 340 + 3575,
++			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3575,
++		},
++		{
++			// A draft context that cannot share allocates its own compute
++			// buffers and prints no sched_new line.
++			name: "draft context with its own compute buffers adds up",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
++				"sched_reserve: reserving ...\n",
++				"sched_shared_parent: the MoE cache uses the parent compute buffers, not sharing them\n",
++				"sched_reserve:       MTL0 compute buffer size =   512.00 MiB\n",
++			},
++			wantGPU:   1102.52 + 10880 + 340 + 3575 + 512,
++			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 3575 + 512,
++		},
++		{
++			// The output buffer of a later context ends the shared state, so
++			// a context that does not share is still added.
++			name: "context after a sharing draft context adds up",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   340.00 MiB\n",
++				"sched_new: sharing the compute buffers of the parent context\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++				"llama_context:        CPU  output buffer size =     1.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   100.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =   512.00 MiB\n",
++			},
++			wantGPU:   1102.52 + 10880 + 340 + 100 + 3575 + 512,
++			wantTotal: 1102.52 + 1 + 10880 + 1 + 340 + 1 + 100 + 3575 + 512,
++		},
++		{
++			// A model load ends the shared state too. The second pass has no
++			// output lines, like the final load in the rc21 capture below.
++			name: "load after a sharing draft context adds up",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =   100.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   500.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =    50.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =    20.00 MiB\n",
++				"sched_new: sharing the compute buffers of the parent context\n",
++				"sched_reserve:       MTL0 compute buffer size =    50.00 MiB\n",
++				"load_tensors:  MTL0_Mapped model buffer size =   200.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =   600.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =    60.00 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size =    30.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =    25.00 MiB\n",
++			},
++			wantGPU:   200 + 600 + 30 + 60 + 25,
++			wantTotal: 200 + 600 + 30 + 60 + 25,
++		},
++		{
++			// llama.cpp b13448 and later log a compute buffer again, at
++			// its full new size, each time the memory module grows it at
++			// run time. The latest line stands; summing them would raise
++			// the count with every growth. As on main, it is counted
++			// beside the sched_reserve line it supersedes, which runs
++			// high by the old size. Built from b13494's format string.
++			name: "compute buffer grown at run time is not summed",
++			lines: []string{
++				"load_tensors:  MTL0_Mapped model buffer size =  1102.52 MiB\n",
++				"llama_kv_cache:       MTL0 KV buffer size = 10880.00 MiB\n",
++				"sched_reserve:       MTL0 compute buffer size =  3575.00 MiB\n",
++				"memory_update:       MTL0 compute buffer size =  3600.00 MiB\n",
++				"memory_update:       MTL0 compute buffer size =  3700.00 MiB\n",
++			},
++			wantGPU:   1102.52 + 10880 + 3575 + 3700,
++			wantTotal: 1102.52 + 10880 + 3575 + 3700,
++		},
  		{
  			name: "rc21 fit probe accounting",
  			lines: []string{
-@@ -3664,6 +3735,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
+@@ -3664,6 +3875,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
  			wantTotalMiB: 368.50 + 129.49 + 0.75 + 32.50 + 47.50 + 20.76 + 24.51,
  			wantVRAMMiB:  366.80 + 47.50 + 20.76,
  		},
