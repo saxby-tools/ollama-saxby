@@ -13,7 +13,7 @@ each one. One patch per PR is the rule.
 | Thing | Where |
 | --- | --- |
 | Patches, build script, CI | github.com/saxby-tools/ollama-saxby, checked out at `~/Workspaces/ollama-saxby` |
-| PR branches | github.com/saxby-tools/ollama, a GitHub fork that exists to hold PR heads; its `main` stays equal to upstream, the upstream branches it was forked with are left alone, and Actions are off |
+| PR branches | github.com/saxby-tools/ollama, a GitHub fork that exists to hold PR heads; its `main` never gets commits of its own, the upstream branches it was forked with are left alone, and Actions are off |
 | Local Ollama clone | `~/Workspaces/ollama`: remote `origin` is ollama/ollama, remote `saxby` is the PR-branch fork, remote `fork` is the older personal fork that still holds the three PRs opened from it |
 | Production binary | `~/.local/opt/ollama-saxby/current/bin/ollama`, started by the `local.ollama` LaunchAgent, log at `/opt/homebrew/var/log/ollama.log` |
 | `ollama` in the shell | `~/.local/bin/ollama`, a link to the production binary. It sits ahead of Homebrew's `/opt/homebrew/bin/ollama` on the path, so the client is always the build the server runs |
@@ -37,19 +37,40 @@ each one. One patch per PR is the rule.
    (next section). The PRs do not all live in one fork:
    [`AGENTS.md`](AGENTS.md) has the map.
 
+   Someone else may open a PR against a fork instead of ollama/ollama.
+   GitHub sent no notice of the first one, so look:
+
+   ```bash
+   gh pr list --repo nikolowry/ollama --state open
+   ```
+
+   ```bash
+   gh pr list --repo saxby-tools/ollama --state open
+   ```
+
+   One that targets a branch behind an open PR of ours is a
+   contribution to that PR. Check it against the source it mirrors,
+   run the tests on the merged result, and if it is right merge it
+   with a merge commit, cut the patch again and credit the author in
+   the upstream PR's description. Anything else belongs on
+   ollama/ollama: draft the reply that says so and ask before posting
+   or closing.
+
 2. **Patch set equals PR set.** `ls patches/` should show one file per
    open PR. Two files with the same suffix mean a review fix was added
    as its own file; cut the PR's whole diff as one commit instead
    ("Adding or regenerating a patch", step 3). A file with no suffix
    is missing its `Ollama-PR:` trailer.
 
-3. **Fork main equals upstream.**
+3. **Fork main.** Nothing reads `main` on either fork. A PR is
+   compared with ollama/ollama's `main`, and a PR branch is brought up
+   to date by merging `origin/main`. A fork whose `main` is behind is
+   not a finding and is not reported. The one rule is that it never
+   gets commits of its own. To tidy it:
 
    ```bash
    gh repo sync saxby-tools/ollama --source ollama/ollama
    ```
-
-   The fork never gets commits of its own on `main`.
 
 4. **Release pin.** `ollama.version` is the newest release CI has
    verified. If `release-check` opened an issue in ollama-saxby, a
