@@ -162,14 +162,23 @@ It loads no model and builds nothing native.
 The maintainer's Mac runs the build from this repo as its production
 Ollama, behind the `local.ollama` LaunchAgent.
 
-- A full `./build.sh` takes two to four minutes at full CPU. A restart
-  unloads every model. Say so before either, and do neither to test a
-  change: `--prepare-only` is enough.
+- **Production follows the pin, and the pass keeps it there.** When
+  `ollama.version` or a patch's diff has moved past the running build,
+  build and restart in that pass; `MAINTAINING.md`, "Production
+  version", has the steps. Do not ask first, and do not hand the
+  commands back. Production sat on v0.40.15 from Nov. 8 to Dec. 22,
+  2026, ten releases behind, while every daily pass reported the gap
+  and left it for the maintainer.
+- A full `./build.sh` takes two to four minutes at full CPU, and a
+  restart unloads every model. Never restart while a model is loaded,
+  and do neither to test a change: `--prepare-only` is enough.
 - Production must include the MLX engine. Safetensors models run on
   it, and a build without it cannot load them. `build.sh` stops rather
   than drop MLX; do not pass `--no-mlx` for a production build.
-- An Xcode update removes the Metal Toolchain. The fix is
-  `xcodebuild -downloadComponent MetalToolchain`.
+- An Xcode update removes the Metal Toolchain, and `build.sh` then
+  exits 4. The fix is `xcodebuild -downloadComponent MetalToolchain`,
+  about 840 MB from Apple. The maintainer has approved running it
+  unasked; run it with `DEVELOPER_DIR` set to the full Xcode.
 - `xcode-select` points at the Command Line Tools, which have no Metal
   compiler. `build.sh` sets `DEVELOPER_DIR` to the full Xcode for its
   own run; do the same for a manual `cmake` or `go build`.
@@ -208,5 +217,6 @@ be asked. The limits:
   with what was measured, is routine. Opening a PR, closing one, or
   filing an issue on ollama/ollama speaks for the maintainer in a new
   place: draft it and ask first.
-- Rebuilding or restarting the production Ollama is never part of a
-  push. Report that the pin moved and leave the rest to the maintainer.
+- A push that moves the pin or changes a patch's diff is not the end
+  of the pass. Bring production up to it afterwards (`MAINTAINING.md`,
+  "Production version") and report the version that is now running.
