@@ -20,7 +20,7 @@ release on its own and opens an issue only when a patch stops applying.
 
 | Patch | Upstream PR | Fixes |
 | --- | --- | --- |
-| 0001 | [ollama#19327](https://github.com/ollama/ollama/pull/19327) | The memory estimate sized every layer's KV cache the same way, at f16 and full context: gemma4:31b predicted 57.9 GiB, used 31.0. Also counts an explicit num_batch in the sliding window, skips layers that hold no cache of their own, and pads the context to 256 cells as llama.cpp does |
+| 0001 | [ollama#19327](https://github.com/ollama/ollama/pull/19327) | The memory estimate sized every layer's KV cache the same way, at f16 and full context: gemma4:31b predicted 57.9 GiB, used 31.0. Also counts an explicit num_batch in the sliding window, skips layers that hold no cache of their own, pads the context to 256 cells as llama.cpp does, sizes MTP layers at f16, where llama-server keeps them, and gives qwen4exp its hybrid layers and indexer cache |
 | 0002 | [ollama#19324](https://github.com/ollama/ollama/pull/19324) | Only the last chunk of each buffer was counted: 5.8 GiB tracked for a model using about 33 GiB |
 | 0003 | [ollama#19325](https://github.com/ollama/ollama/pull/19325) | On Metal, free memory was re-checked before macOS returned it, so one eviction became two |
 | 0004 | [ollama#19419](https://github.com/ollama/ollama/pull/19419) | MLX models skipped the memory pre-flight and were booked at their weights: qwen3.8:27b booked at 16.9 GiB reached 78.8 GiB and the kernel panicked |
