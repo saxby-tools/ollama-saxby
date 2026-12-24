@@ -46,17 +46,17 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 Co-Authored-By: yezhengli-Mr9 <16505983+yezhengli-Mr9@users.noreply.github.com>
 Ollama-PR: https://github.com/ollama/ollama/pull/19327
 ---
- llm/llama_server.go      | 226 +++++++++++++++++++--
- llm/llama_server_test.go | 429 +++++++++++++++++++++++++++++++++++++++
+ llm/llama_server.go      | 261 ++++++++++++++++++-
+ llm/llama_server_test.go | 543 +++++++++++++++++++++++++++++++++++++++
  server/sched.go          |   8 +-
  server/sched_test.go     |   2 +
- 4 files changed, 648 insertions(+), 17 deletions(-)
+ 4 files changed, 797 insertions(+), 17 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index 80d5862..5a24d3d 100644
+index 80d5862..ebb591a 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -3064,25 +3064,225 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+@@ -3064,25 +3064,260 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
  	return total, vram
  }
  
@@ -65,6 +65,12 @@ index 80d5862..5a24d3d 100644
 +// window plus one batch, so the window is sized with the larger of this and
 +// an explicit num_batch, which appendBatchArgs passes through as -ub.
 +const llamaServerMaxUbatch = 2048
++
++// llamaServerDraftCacheType is the cache type of a draft context, the MTP
++// draft context included. llama-server takes it from --cache-type-k-draft
++// and --cache-type-v-draft, which Ollama does not pass, so it stays at
++// llama.cpp's default whatever the main context's cache type is.
++const llamaServerDraftCacheType = "f16"
 +
  // PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
 -// Uses model file size as a proxy for weights plus a rough KV cache estimate.
@@ -95,7 +101,8 @@ index 80d5862..5a24d3d 100644
 +// layers kvCacheLayers rules out. Layers marked in sliding_window_pattern
 +// store only the window, and non-causal models (embedding encoders) keep no
 +// cache at all. Context padding follows partitioned caches, conservatively
-+// covering the unified caches used for decision requests.
++// covering the unified caches used for decision requests. MTP layers are
++// held by the draft context, in llamaServerDraftCacheType.
 +func predictKVCache(kv *gguf.Metadata, numCtx, numParallel, numBatch int, mtpDraft bool, cacheType string) uint64 {
 +	if !kv.Bool("attention.causal", true) {
 +		return 0
@@ -112,7 +119,9 @@ index 80d5862..5a24d3d 100644
 -	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
 +	headCountKV := layerValues(kv, "attention.head_count_kv", layers, headCount)
 +	ownCache := kvCacheLayers(kv, layers, mtpDraft)
++	trunk := kvCacheTrunkLayers(kv, layers)
 +	keysOnly := kvCacheKeysOnly(kv)
++	indexer := kvCacheIndexerWidth(kv)
 +
 +	headK := kv.Uint("attention.key_length", kv.EmbeddingLength()/headCount[0])
 +	headV := kv.Uint("attention.value_length", kv.EmbeddingLength()/headCount[0])
@@ -155,19 +164,26 @@ index 80d5862..5a24d3d 100644
 +	// A quantized V cache requires flash attention, which stores V as is.
 +	// Without flash attention llama.cpp transposes V and pads every layer to
 +	// the widest one, counting layers with no cache of their own, so
-+	// unquantized caches are sized that way.
-+	bytesPer32 := kvCacheBytesPer32(cacheType)
-+	quantized := bytesPer32 < kvCacheBytesPer32("f16")
++	// unquantized caches are sized that way. The indexer cache has no V.
++	mainBytesPer32 := kvCacheBytesPer32(cacheType)
++	draftBytesPer32 := kvCacheBytesPer32(llamaServerDraftCacheType)
++	unquantized := kvCacheBytesPer32("f16")
 +
-+	var values uint64
++	// Every cell count is a multiple of 256, so the division is exact.
++	var bytes uint64
 +	for il := range layers {
 +		if widthK[il] == 0 || !ownCache[il] {
 +			continue
 +		}
  
 -	return weights + kvCache
++		bytesPer32 := mainBytesPer32
++		if il >= trunk {
++			bytesPer32 = draftBytesPer32
++		}
++
 +		v := widthV[il]
-+		if !quantized {
++		if bytesPer32 >= unquantized {
 +			v = widestV
 +		}
 +
@@ -176,22 +192,20 @@ index 80d5862..5a24d3d 100644
 +			layerCells = swaCells
 +		}
 +
-+		values += (widthK[il] + v) * layerCells
++		bytes += (widthK[il] + v + indexer) * layerCells * bytesPer32 / 32
 +	}
 +
-+	return values * bytesPer32 / 32
++	return bytes
 +}
 +
 +// kvCacheLayers reports which layers get a KV cache of their own in the main
 +// context. Beyond layers with no KV heads, llama.cpp gives none to:
 +//
-+//   - MTP layers, the last nextn_predict_layers blocks. Their cache lives in
-+//     the MTP draft context, which exists only when drafting is on. A
-+//     graniteswitch model reuses the key for a router layer the trunk
-+//     attends, so it keeps its cache.
-+//   - recurrent layers of qwen3next, qwen35 and qwen35moe, which are marked
-+//     by attention.recurrent_layers, or else are every layer but each
-+//     full_attention_interval-th (4 when the key is missing).
++//   - MTP layers, the layers from kvCacheTrunkLayers on. Their cache lives
++//     in the MTP draft context, which exists only when drafting is on.
++//   - recurrent layers of qwen3next, qwen35, qwen35moe and qwen4exp, which
++//     are marked by attention.recurrent_layers, or else are every layer but
++//     each full_attention_interval-th (4 when the key is missing).
 +//   - the gemma layers that read an earlier layer's cache: the last
 +//     attention.shared_kv_layers of gemma4, and layer 20 onward of gemma3n.
 +//
@@ -202,17 +216,14 @@ index 80d5862..5a24d3d 100644
 +	own := slices.Repeat([]bool{true}, layers)
 +	arch := kv.Architecture()
 +
-+	trunk := layers
-+	if nextn := int(kv.Uint("nextn_predict_layers")); nextn > 0 && nextn < layers && arch != "graniteswitch" {
-+		trunk = layers - nextn
-+		for il := trunk; il < layers; il++ {
-+			own[il] = mtpDraft
-+		}
++	trunk := kvCacheTrunkLayers(kv, layers)
++	for il := trunk; il < layers; il++ {
++		own[il] = mtpDraft
 +	}
 +
 +	shared := trunk
 +	switch arch {
-+	case "qwen3next", "qwen35", "qwen35moe":
++	case "qwen3next", "qwen35", "qwen35moe", "qwen4exp":
 +		recurrent := kv.KeyValue("attention.recurrent_layers").Bools()
 +		interval := int(kv.Uint("full_attention_interval", 4))
 +		for il := range trunk {
@@ -234,6 +245,30 @@ index 80d5862..5a24d3d 100644
 +	}
 +
 +	return own
++}
++
++// kvCacheTrunkLayers returns how many of a model's layers the main context
++// runs. The rest, the last nextn_predict_layers blocks, are MTP layers. A
++// graniteswitch model reuses the key for a router layer the trunk attends,
++// so all of its layers are trunk layers.
++func kvCacheTrunkLayers(kv *gguf.Metadata, layers int) int {
++	nextn := int(kv.Uint("nextn_predict_layers"))
++	if nextn <= 0 || nextn >= layers || kv.Architecture() == "graniteswitch" {
++		return layers
++	}
++	return layers - nextn
++}
++
++// kvCacheIndexerWidth returns the values per cell of the indexer cache that
++// a qwen4exp layer holds beside its KV cache. Sparse attention picks the
++// cells to attend from it. It stores keys only, for one head, in the K cache
++// type: the raw key and the pooled key side by side, each
++// attention.indexer.key_length wide. The MTP layer has one too.
++func kvCacheIndexerWidth(kv *gguf.Metadata) uint64 {
++	if kv.Architecture() != "qwen4exp" {
++		return 0
++	}
++	return 2 * kv.Uint("attention.indexer.key_length")
 +}
 +
 +// kvCacheKeysOnly reports a multi-head latent attention cache, which stores K
@@ -296,7 +331,7 @@ index 80d5862..5a24d3d 100644
  
  // memoryParsingWriter wraps an io.Writer and parses llama-server log output
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index bc8366c..75dd68f 100644
+index bc8366c..aa4e529 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
 @@ -8,6 +8,7 @@ import (
@@ -307,7 +342,7 @@ index bc8366c..75dd68f 100644
  	"net"
  	"net/http"
  	"net/http/httptest"
-@@ -4210,6 +4211,434 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
+@@ -4210,6 +4211,548 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
  	}
  }
  
@@ -645,6 +680,36 @@ index bc8366c..75dd68f 100644
 +			want: 6 * perLayer,
 +		},
 +		{
++			name: "qwen4exp follows the qwen35 rule and adds an indexer cache",
++			kv:   model("qwen4exp", 8, gguftest.KV{"attention.indexer.key_length": uint32(8)}),
++			want: 2 * (perLayer + 2*8*256*2),
++		},
++		{
++			name: "qwen4exp reads the recurrent_layers array",
++			kv: model("qwen4exp", 8, gguftest.KV{
++				"attention.indexer.key_length": uint32(8),
++				"attention.recurrent_layers":   []bool{true, false, true, false, true, false, true, false},
++			}),
++			want: 4 * (perLayer + 2*8*256*2),
++		},
++		{
++			name: "qwen4exp mtp layer has no cache without drafting",
++			kv: model("qwen4exp", 9, gguftest.KV{
++				"attention.indexer.key_length": uint32(8),
++				"nextn_predict_layers":         uint32(1),
++			}),
++			want: 2 * (perLayer + 2*8*256*2),
++		},
++		{
++			name: "qwen4exp mtp layer has a cache and an indexer when drafting",
++			kv: model("qwen4exp", 9, gguftest.KV{
++				"attention.indexer.key_length": uint32(8),
++				"nextn_predict_layers":         uint32(1),
++			}),
++			mtpDraft: true,
++			want:     3 * (perLayer + 2*8*256*2),
++		},
++		{
 +			name: "deepseek2 mla stores keys only",
 +			kv: model("deepseek2", 2, gguftest.KV{
 +				"attention.key_length_mla":   uint32(8),
@@ -666,6 +731,90 @@ index bc8366c..75dd68f 100644
 +		t.Run(tc.name, func(t *testing.T) {
 +			kv := loadTestGGUF(t, tc.kv).KV()
 +			got := predictKVCache(kv, 100, 1, 0, tc.mtpDraft, "f16")
++			if got != tc.want {
++				t.Errorf("predictKVCache() = %d, want %d", got, tc.want)
++			}
++		})
++	}
++}
++
++// TestPredictKVCacheDraftCacheType checks that MTP layers are sized at f16
++// when the main cache is quantized. llama-server builds the draft context's
++// parameters in common_base_params_to_speculative, which takes the cache
++// type from --cache-type-k-draft and --cache-type-v-draft. Ollama passes
++// neither, so the draft context keeps llama.cpp's default.
++func TestPredictKVCacheDraftCacheType(t *testing.T) {
++	model := func(arch string, extra gguftest.KV) gguftest.KV {
++		kv := gguftest.KV{
++			"general.architecture":            arch,
++			arch + ".block_count":             uint32(9),
++			arch + ".embedding_length":        uint32(64),
++			arch + ".attention.head_count":    uint32(4),
++			arch + ".attention.head_count_kv": uint32(2),
++			arch + ".nextn_predict_layers":    uint32(1),
++		}
++		for k, v := range extra {
++			kv[arch+"."+k] = v
++		}
++		return kv
++	}
++
++	// Layers 3 and 7 of the trunk's 8 are not recurrent. Each holds 2 heads
++	// of 16 values for K and for V, over 256 cells.
++	const (
++		q8Layer  = (2*16 + 2*16) * 256 * 34 / 32
++		f16Layer = (2*16 + 2*16) * 256 * 2
++		q8Index  = 2 * 8 * 256 * 34 / 32
++		f16Index = 2 * 8 * 256 * 2
++	)
++
++	cases := []struct {
++		name      string
++		kv        gguftest.KV
++		mtpDraft  bool
++		cacheType string
++		want      uint64
++	}{
++		{
++			name:      "q8_0 trunk without drafting",
++			kv:        model("qwen35", nil),
++			cacheType: "q8_0",
++			want:      2 * q8Layer,
++		},
++		{
++			name:      "q8_0 trunk with an f16 mtp layer",
++			kv:        model("qwen35", nil),
++			mtpDraft:  true,
++			cacheType: "q8_0",
++			want:      2*q8Layer + f16Layer,
++		},
++		{
++			name:      "f16 trunk and mtp layer",
++			kv:        model("qwen35", nil),
++			mtpDraft:  true,
++			cacheType: "f16",
++			want:      3 * f16Layer,
++		},
++		{
++			name:      "f32 trunk with an f16 mtp layer",
++			kv:        model("qwen35", nil),
++			mtpDraft:  true,
++			cacheType: "f32",
++			want:      2*2*f16Layer + f16Layer,
++		},
++		{
++			name:      "qwen4exp indexers follow their layer's type",
++			kv:        model("qwen4exp", gguftest.KV{"attention.indexer.key_length": uint32(8)}),
++			mtpDraft:  true,
++			cacheType: "q8_0",
++			want:      2*(q8Layer+q8Index) + f16Layer + f16Index,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			kv := loadTestGGUF(t, tc.kv).KV()
++			got := predictKVCache(kv, 100, 1, 0, tc.mtpDraft, tc.cacheType)
 +			if got != tc.want {
 +				t.Errorf("predictKVCache() = %d, want %d", got, tc.want)
 +			}
