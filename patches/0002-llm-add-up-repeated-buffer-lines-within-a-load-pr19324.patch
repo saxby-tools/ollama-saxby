@@ -51,10 +51,10 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19324
  2 files changed, 478 insertions(+), 3 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index ebb591a..772fd07 100644
+index ba7b2b2..6ae4b27 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -3339,6 +3339,38 @@ type memoryParsingWriter struct {
+@@ -3349,6 +3349,38 @@ type memoryParsingWriter struct {
  	inner   io.Writer
  	runner  *llamaServerRunner
  	buffers map[memoryBufferKey]memoryBuffer
@@ -93,7 +93,7 @@ index ebb591a..772fd07 100644
  }
  
  type memoryBufferKey struct {
-@@ -3349,6 +3381,7 @@ type memoryBufferKey struct {
+@@ -3359,6 +3391,7 @@ type memoryBufferKey struct {
  
  type memoryBuffer struct {
  	bytes uint64
@@ -101,7 +101,7 @@ index ebb591a..772fd07 100644
  }
  
  // deviceFreeRegex matches per-device free VRAM reported at model load time:
-@@ -3362,6 +3395,27 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
+@@ -3372,6 +3405,27 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
  // component so repeated fit/probe values can be replaced by the final load.
  var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
  
@@ -129,7 +129,7 @@ index ebb591a..772fd07 100644
  var (
  	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
  	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
-@@ -3423,17 +3477,63 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+@@ -3433,17 +3487,63 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
  					w.runner.gpuLayerOverflow += int(overflowing)
  				}
  			}
@@ -196,7 +196,7 @@ index ebb591a..772fd07 100644
  					w.updateRunnerMemoryLocked()
  				}
  			}
-@@ -3442,6 +3542,26 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
+@@ -3452,6 +3552,26 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
  	return w.inner.Write(b)
  }
  
@@ -224,10 +224,10 @@ index ebb591a..772fd07 100644
  	var total, gpu, modelFileBacked, cpuMappedModel uint64
  	byDevice := make(map[string]uint64)
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index aa4e529..3a496b4 100644
+index 3c74456..789da2d 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
-@@ -3307,6 +3307,337 @@ func TestMemoryParsingWriter(t *testing.T) {
+@@ -3309,6 +3309,337 @@ func TestMemoryParsingWriter(t *testing.T) {
  			wantGPU:   1100 + 2200 + 330 + 10 + 20,
  			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
  		},
@@ -565,7 +565,7 @@ index aa4e529..3a496b4 100644
  		{
  			name: "rc21 fit probe accounting",
  			lines: []string{
-@@ -3664,6 +3995,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
+@@ -3666,6 +3997,30 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
  			wantTotalMiB: 368.50 + 129.49 + 0.75 + 32.50 + 47.50 + 20.76 + 24.51,
  			wantVRAMMiB:  366.80 + 47.50 + 20.76,
  		},

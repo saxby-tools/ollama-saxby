@@ -53,10 +53,10 @@ Ollama-PR: https://github.com/ollama/ollama/pull/19327
  4 files changed, 797 insertions(+), 17 deletions(-)
 
 diff --git a/llm/llama_server.go b/llm/llama_server.go
-index 80d5862..ebb591a 100644
+index 5612809..ba7b2b2 100644
 --- a/llm/llama_server.go
 +++ b/llm/llama_server.go
-@@ -3064,25 +3064,260 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
+@@ -3074,25 +3074,260 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
  	return total, vram
  }
  
@@ -331,7 +331,7 @@ index 80d5862..ebb591a 100644
  
  // memoryParsingWriter wraps an io.Writer and parses llama-server log output
 diff --git a/llm/llama_server_test.go b/llm/llama_server_test.go
-index bc8366c..aa4e529 100644
+index 5ad2d4b..3c74456 100644
 --- a/llm/llama_server_test.go
 +++ b/llm/llama_server_test.go
 @@ -8,6 +8,7 @@ import (
@@ -342,7 +342,7 @@ index bc8366c..aa4e529 100644
  	"net"
  	"net/http"
  	"net/http/httptest"
-@@ -4210,6 +4211,548 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
+@@ -4212,6 +4213,548 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
  	}
  }
  
